@@ -8,7 +8,7 @@ import time
 from collections import defaultdict, deque
 from pathlib import Path
 
-from aiohttp import web
+from aiohttp import ClientError, web
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
@@ -32,6 +32,11 @@ class WhaleFeatures(Star):
         self.notice_locks=defaultdict(asyncio.Lock)
     def friends(self):return self.config.get('friend_sessions',[])
     def managers(self):return self.config.get('management_sessions',[])
+    def deployment_target(self):
+        return next(
+            (origin for origin in self.managers() if origin not in self.store.muted_github_deploy_sessions),
+            None,
+        )
     def hospitals(self):return self.config.get('hospital_sessions',[])
     def spawn(self,coro):
         task=asyncio.create_task(coro);self.jobs.add(task);task.add_done_callback(self.jobs.discard);return task
@@ -150,7 +155,11 @@ class WhaleFeatures(Star):
             if origin in self.managers() and addressed:
                 if command in ('部署结果','查询部署结果','最近部署'):
                     row=self.store.db.execute('SELECT payload FROM deployments ORDER BY created DESC LIMIT 1').fetchone()
-                    answer=deployment_text(json.loads(row['payload'])) if row else '当前没有已接收的部署结果。'
+                    version = self.store.get(Store.SITE_VERSION_KEY)
+                    parts = [f"【最近确认的官网版本】{version['commit'][:7]}"] if version else []
+                    if row:
+                        parts.append('最近收到的脚本结果\n' + deployment_text(json.loads(row['payload'])))
+                    answer = '\n\n'.join(parts) or '当前没有已确认的官网版本或已接收的部署结果。'
                     await self.send_reply(event,answer);return
                 if command in ('待办','待办列表','查看待办'):
                     await self.send_reply(event,self.todo_list(origin));return
@@ -464,6 +473,23 @@ class WhaleFeatures(Star):
                     state.update(alerted=True,incident=str(int(time.time())))
                     for origin in self.managers():self.store.queue('site-alert:'+state['incident']+name+origin,origin,'【官网访问异常】'+name+'连续3次检查未通过；可能是站点或监测网络问题，请人工核对。\n'+url)
             self.store.set(key,state)
+        await self.check_site_version()
+
+    async def check_site_version(self):
+        commit = None
+        try:
+            response = await asyncio.wait_for(
+                self.net.request('GET', 'https://pczafu.cn/api/v1/health',
+                                 headers={'Cache-Control': 'no-cache'}),
+                timeout=6,
+            )
+            if isinstance(response, dict) and response.get('success') is True:
+                data = response.get('data')
+                if isinstance(data, dict) and data.get('status') == 'ok' and data.get('database') == 'reachable':
+                    commit = data.get('commit')
+        except (ClientError, OSError, RuntimeError, ValueError, TimeoutError):
+            pass
+        self.store.observe_site_version(commit, self.deployment_target())
     async def todo_reminders(self):
         now=time.time()
         rows=self.store.db.execute("SELECT * FROM todos WHERE state='open' AND due<=? AND reminded=0",(now,)).fetchall()
