@@ -95,8 +95,11 @@ def deployment_text(p):
     return '\n'.join(lines)
 
 class Store:
+    SITE_VERSION_KEY = 'site:confirmed-version'
+
     def __init__(self,path,muted_github_deploy_sessions=None):
         self.muted_github_deploy_sessions=frozenset(muted_github_deploy_sessions or [])
+        self.site_version_candidate = None
         self.db=sqlite3.connect(path,isolation_level=None)
         self.db.row_factory=sqlite3.Row
         self.db.executescript('''
@@ -132,6 +135,43 @@ class Store:
         muted=origin in self.muted_github_deploy_sessions and (key.startswith('gh:') or key.startswith('deploy:'))
         state='suppressed' if muted else 'pending'
         self.db.execute('INSERT OR IGNORE INTO outbox(id,origin,body,state,created,available) VALUES(?,?,?,?,?,?)',(key,origin,body[:1800],state,time.time(),available or time.time()))
+    def observe_site_version(self, commit, origin):
+        """Confirm a version change and enqueue its notice in the same transaction."""
+        if not isinstance(commit, str) or not re.fullmatch(r'[a-fA-F0-9]{40}', commit):
+            self.site_version_candidate = None
+            return
+
+        commit = commit.lower()
+        state = self.get(self.SITE_VERSION_KEY)
+        if state is None:
+            self.set(self.SITE_VERSION_KEY, {'commit': commit, 'sequence': 0})
+            return
+        previous = state['commit']
+        if commit == previous:
+            self.site_version_candidate = None
+            return
+        if commit != self.site_version_candidate:
+            self.site_version_candidate = commit
+            return
+
+        sequence = state['sequence'] + 1
+        width = 7
+        while previous[:width] == commit[:width]:
+            width += 1
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            if origin:
+                self.queue(
+                    f'deploy:site-version:{sequence}:{origin}', origin,
+                    f'【官网版本变更】{previous[:width]} → {commit[:width]}',
+                )
+            self.set(self.SITE_VERSION_KEY, {'commit': commit, 'sequence': sequence})
+            self.db.execute('COMMIT')
+        except BaseException:
+            self.db.execute('ROLLBACK')
+            raise
+        self.site_version_candidate = None
+
     def deploy(self,p,origin):
         key=p['operation_id']; h=digest(p)
         old=self.db.execute('SELECT hash FROM deployments WHERE id=?',(key,)).fetchone()
@@ -143,6 +183,8 @@ class Store:
         try:
             self.db.execute('INSERT INTO deployments VALUES(?,?,?,?)',(key,h,json.dumps(p,ensure_ascii=False),time.time()))
             self.queue('deploy:'+key,origin,deployment_text(p))
+            if p['status'] in ('success', 'rollback'):
+                self.db.execute("UPDATE outbox SET state='suppressed' WHERE id=?", ('deploy:' + key,))
             self.db.execute('COMMIT')
         except BaseException:
             self.db.execute('ROLLBACK');raise
