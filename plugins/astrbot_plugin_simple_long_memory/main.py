@@ -90,6 +90,25 @@ def _current_speaker_subject(event: AstrMessageEvent, scope: str) -> str:
     return event.get_sender_id()
 
 
+_PERSONAL_REJECT = re.compile(
+    r"家庭|原生|父母|父亲|母亲|感情|恋爱|对象|婆娘|婚姻|政治|台湾|立场|健康|心理|ASD|病|医疗|"
+    r"学费|工资|收入|消费|购买|打算.*买|耳机|硬盘|考研|考试|成绩|英语|绝望|大三|年级|店铺|评价|"
+    r"垃圾|讨厌|折磨|童年|上学|课程|作业|视频|机器人|绘图|游戏设计|UI|服装设计"
+)
+_PERSONAL_ALLOW = re.compile(
+    r"称呼|昵称|名字|音乐|歌曲|歌手|粤语|周杰伦|职业|工作方向|职业方向|从事|云计算|网络安全|表情包|互动|边界|偏好|喜欢|感兴趣"
+)
+
+
+def _personal_preference_allowed(mem: dict[str, Any]) -> bool:
+    content = str(mem.get("content") or "")
+    topics = " ".join(str(item) for item in (mem.get("topics") or []))
+    text = content + " " + topics
+    if _PERSONAL_REJECT.search(text):
+        return False
+    return bool(_PERSONAL_ALLOW.search(text))
+
+
 def _flatten_content(content: Any) -> str:
     """将内容转换为字符串"""
     if content is None:
@@ -1116,6 +1135,7 @@ class MemoryPlugin(Star):
             stored_count = 0
             skipped_empty_count = 0
             store_failures = 0
+            personal_stored = 0
             for mem in memories:
                 memory_domain = mem.get("type", "fact")
                 scope = mem.get("scope", MemoryScope.PERSONAL)
@@ -1142,6 +1162,13 @@ class MemoryPlugin(Star):
                     skipped_empty_count += 1
                     continue
 
+                if scope == MemoryScope.PERSONAL:
+                    if personal_stored >= 2 or not _personal_preference_allowed(mem):
+                        logger.debug(
+                            "[简单长期记忆] 自动提取跳过个人记忆: out_of_scope"
+                        )
+                        continue
+
                 domain = normalize_domain(memory_domain)
 
                 try:
@@ -1160,6 +1187,8 @@ class MemoryPlugin(Star):
                         allowed_sender_ids=allowed_sender_ids,
                     )
                     stored_count += 1
+                    if scope == MemoryScope.PERSONAL:
+                        personal_stored += 1
                     logger.debug(
                         "[简单长期记忆] 自动提取写入完成: uri=%s, domain=%s, "
                         "scope=%s, content=%s",
