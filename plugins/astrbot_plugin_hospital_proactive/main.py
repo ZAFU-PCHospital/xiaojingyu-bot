@@ -28,6 +28,77 @@ def with_proactive_hint(text):
         return text
     return (text + '\n\n' if text else '') + PROACTIVE_HINT
 
+
+_CANDIDATE_PREFIX = '【自动候选，用户没有实际@'
+_DECISION_ACTIONS = {'answer', 'skip', 'resolved', 'silent'}
+
+
+def _content_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return ''.join(str(x.get('text', '')) if isinstance(x, dict) else str(x) for x in content)
+    return ''
+
+
+def _replace_content(ctx, text):
+    value = dict(ctx)
+    if isinstance(ctx.get('content'), list):
+        value['content'] = [{'type': 'text', 'text': text}]
+    else:
+        value['content'] = text
+    return value
+
+
+def _raw_decision(text):
+    value = None
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError):
+        decoder = json.JSONDecoder()
+        for index, char in enumerate(text or ''):
+            if char != '{':
+                continue
+            try:
+                candidate, _ = decoder.raw_decode(text[index:])
+            except ValueError:
+                continue
+            if isinstance(candidate, dict) and set(candidate) <= {'action', 'answer'} and candidate.get('action') in _DECISION_ACTIONS:
+                value = candidate
+                break
+    if isinstance(value, dict) and set(value) <= {'action', 'answer'} and value.get('action') in _DECISION_ACTIONS:
+        answer = value.get('answer', '')
+        return value.get('action'), answer if isinstance(answer, str) else ''
+    return None
+
+
+def sanitize_contexts(contexts):
+    """清理历史中的主动回复协议 JSON 与合成候选提示，避免正常回复模仿。"""
+    if not isinstance(contexts, list):
+        return
+    cleaned = []
+    for ctx in contexts:
+        if not isinstance(ctx, dict):
+            cleaned.append(ctx)
+            continue
+        role = ctx.get('role')
+        text = _content_text(ctx.get('content'))
+        if role == 'user' and text.startswith(_CANDIDATE_PREFIX):
+            end = text.find('】')
+            if end >= 0:
+                cleaned.append(_replace_content(ctx, text[end + 1:].lstrip('\n')))
+                continue
+        if role == 'assistant':
+            decision = _raw_decision(text)
+            if decision:
+                action, answer = decision
+                if action == 'answer' and answer.strip():
+                    cleaned.append(_replace_content(ctx, answer.strip()))
+                continue
+        cleaned.append(ctx)
+    contexts[:] = cleaned
+
+
 @register('astrbot_plugin_hospital_proactive', 'Xiaoyuan', '三分类候选、主模型明确决定是否发送；@独立保留', '0.3.0')
 class HospitalProactive(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -169,6 +240,8 @@ class HospitalProactive(Star):
 
     @filter.on_llm_request(priority=1200)
     async def prepare(self, event: AstrMessageEvent, req):
+        if self.enabled(event):
+            sanitize_contexts(req.contexts)
         if not event.get_extra(FLAG, False): return
         req.system_prompt = (req.system_prompt or '')+'\n\n'+DECISION_PROMPT
         sender=getattr(getattr(event.message_obj,'sender',None),'nickname','') or '当前发言者'
