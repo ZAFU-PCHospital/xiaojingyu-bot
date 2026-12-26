@@ -15,6 +15,20 @@ from .policy import DISCLAIMER,with_disclaimer
 from .question_context import QUESTION_CONTEXT_RULE,question_material
 
 
+def _raw_proactive_decision(text):
+    value = (text or '').strip()
+    if not (value.startswith('{') and value.endswith('}')):
+        return None
+    try:
+        data = json.loads(value)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(data, dict) and data.get('action') in ('answer', 'skip', 'resolved', 'silent'):
+        answer = data.get('answer', '')
+        return data.get('action'), answer if isinstance(answer, str) else ''
+    return None
+
+
 @register('astrbot_plugin_pc_hospital', 'Xiaoyuan', '电脑医院上下文、dump和案例闭环', '0.4.0')
 class PcHospitalPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -154,9 +168,26 @@ class PcHospitalPlugin(Star):
         elif self.knowledge.enabled():
             req.extra_user_content_parts.append(TextPart(text='本群已启用电脑医院知识库，可按需使用hospital_search_knowledge及网络搜索回答。当前提问者不是AstrBot管理员，只能查询和分析本群文件，不能收录或维护案例，不得声称已保存案例。').mark_as_temp())
 
+    @filter.on_llm_response(priority=1150)
+    async def strip_leaked_decision(self,event: AstrMessageEvent,response):
+        if event.get_extra('_hospital_proactive_candidate',False) or not self._target(event):return
+        decision=_raw_proactive_decision(response.completion_text)
+        if not decision:return
+        action,answer=decision
+        if action=='answer' and answer.strip():
+            response.completion_text=answer.strip()
+        else:
+            response.completion_text=''
+            response.result_chain=None
+            event.set_extra('_hospital_silent_json',True)
+
     @filter.on_decorating_result()
     async def append_hospital_disclaimer(self,event: AstrMessageEvent):
         if not self._target(event):return
+        if event.get_extra('_hospital_silent_json',False):
+            result=event.get_result()
+            if result:result.chain.clear()
+            return
         if event.get_extra('_hospital_case_receipt',False):
             result=event.get_result()
             receipt=event.get_extra('_hospital_case_receipt_text')
