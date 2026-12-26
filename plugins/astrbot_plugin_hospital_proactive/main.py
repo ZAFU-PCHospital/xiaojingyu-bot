@@ -157,6 +157,24 @@ class HospitalProactive(Star):
         release = event.get_extra('_hospital_proactive_release')
         if release: release()
 
+    def hospital_service(self):
+        meta = self.context.get_registered_star('astrbot_plugin_pc_hospital') if hasattr(self.context, 'get_registered_star') else None
+        plugin = getattr(meta, 'star_cls', None) if meta else None
+        return getattr(plugin, 'service', None) if plugin else None
+
+    async def record_direct_reply(self, event, text):
+        if not self.enabled(event):
+            return
+        state = self.user(event)
+        if not event.get_extra('_hospital_proactive_replied', False):
+            state['messages'].append({'user': event.get_extra('_hospital_help_input', '')[:800], 'assistant': text[:1000]})
+            state['context_until'] = time.monotonic() + self.config.get('help_ttl_seconds', 600)
+            state['until'] = state['context_until'] if event.get_extra('_hospital_proactive_approved') else 0
+            event.set_extra('_hospital_proactive_replied', True)
+        if event.get_extra(FLAG, False):
+            self.count(_origin=event.unified_msg_origin, replies=1)
+        self.finish(event)
+
     @filter.event_message_type(filter.EventMessageType.ALL, priority=1100)
     async def consider(self, event: AstrMessageEvent):
         if not self.enabled(event) or str(event.get_sender_id()) == str(event.get_self_id()): return
@@ -284,10 +302,23 @@ class HospitalProactive(Star):
             # Reserve before awaiting so concurrent messages cannot exceed the limit.
             window.append(now)
             try:
-                from data.plugins.astrbot_plugin_pc_hospital.policy import with_disclaimer
-                text=with_proactive_hint(with_disclaimer(answer))
-                await asyncio.wait_for(event.send(event.plain_result(text)),timeout=25)
-                if getattr(event,'_has_send_oper',False):
+                service = self.hospital_service()
+                direct_sent = False
+                if service is not None:
+                    composed = await service.build_reply(event, answer)
+                    if composed.get('buttons'):
+                        text = service.finalize_text(composed, fallback=False, proactive=True)
+                        direct_sent = await service.send_with_buttons(event, text, composed['buttons'])
+                        if not direct_sent:
+                            text = service.finalize_text(composed, fallback=True, proactive=True)
+                    else:
+                        text = service.finalize_text(composed, proactive=True)
+                else:
+                    from data.plugins.astrbot_plugin_pc_hospital.policy import with_disclaimer
+                    text = with_proactive_hint(with_disclaimer(answer))
+                if not direct_sent:
+                    await asyncio.wait_for(event.send(event.plain_result(text)), timeout=25)
+                if direct_sent or getattr(event,'_has_send_oper',False):
                     state=self.user(event)
                     state['messages'].append({'user':event.get_extra('_hospital_help_input','')[:800], 'assistant':text[:1000]})
                     state['context_until']=time.monotonic()+self.config.get('help_ttl_seconds',600)

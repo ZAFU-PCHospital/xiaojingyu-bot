@@ -1,0 +1,221 @@
+import importlib.util
+import sys
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1] / 'plugins' / 'astrbot_plugin_pc_hospital'
+spec = importlib.util.spec_from_file_location('hospital_service_core_test', ROOT / 'service_core.py')
+core = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = core
+spec.loader.exec_module(core)
+
+NOW = datetime(2026, 10, 15, 4, 0, tzinfo=timezone.utc)
+
+
+def activity(uid, status, when, remaining=5):
+    return {
+        'id': uid,
+        'title': '活动' + uid[-1],
+        'location': 'A1',
+        'activityAt': when,
+        'status': status,
+        'capacity': 10,
+        'registeredCount': 10 - remaining,
+        'remaining': remaining,
+    }
+
+
+class RepairIntentTest(unittest.TestCase):
+    def test_examples(self):
+        for text in ['可以来清灰吗？', '下次活动是什么时候', '可以换硅脂吗', '电脑蓝屏了怎么办']:
+            self.assertTrue(core.is_repair_request(text), text)
+
+    def test_plain_chat_is_not_request(self):
+        for text in ['今天天气不错', '刚刚那个梗好笑', '谢谢']:
+            self.assertFalse(core.is_repair_request(text), text)
+
+
+class ActivitySelectionTest(unittest.TestCase):
+    def test_prefers_earliest_open_with_remaining_and_skips_full_open(self):
+        rows = [
+            activity('00000000-0000-4000-8000-000000000001', 'FULL', '2026-10-20T04:00:00Z', 0),
+            activity('00000000-0000-4000-8000-000000000002', 'UPCOMING', '2026-10-18T04:00:00Z', 5),
+            activity('00000000-0000-4000-8000-000000000003', 'OPEN', '2026-10-21T04:00:00Z', 5),
+            activity('00000000-0000-4000-8000-000000000004', 'OPEN', '2026-10-19T04:00:00Z', 3),
+            activity('00000000-0000-4000-8000-000000000005', 'OPEN', '2026-10-22T04:00:00Z', 0),
+        ]
+        picked = core.select_next_activity(rows, NOW)
+        self.assertEqual(picked['kind'], 'available')
+        self.assertEqual(picked['status'], 'OPEN')
+        self.assertEqual(picked['activity']['id'], '00000000-0000-4000-8000-000000000004')
+        self.assertEqual(picked['url'], 'https://pczafu.cn/repair-activities/00000000-0000-4000-8000-000000000004')
+
+    def test_falls_back_to_upcoming_when_no_open_available(self):
+        rows = [
+            activity('00000000-0000-4000-8000-000000000001', 'OPEN', '2026-10-20T04:00:00Z', 0),
+            activity('00000000-0000-4000-8000-000000000002', 'UPCOMING', '2026-10-22T04:00:00Z', 2),
+            activity('00000000-0000-4000-8000-000000000003', 'UPCOMING', '2026-10-21T04:00:00Z', 1),
+        ]
+        picked = core.select_next_activity(rows, NOW)
+        self.assertEqual(picked['kind'], 'available')
+        self.assertEqual(picked['status'], 'UPCOMING')
+        self.assertEqual(picked['activity']['id'], '00000000-0000-4000-8000-000000000003')
+
+    def test_only_full_reports_nearest_full(self):
+        rows = [
+            activity('00000000-0000-4000-8000-000000000001', 'FULL', '2026-10-20T04:00:00Z', 0),
+            activity('00000000-0000-4000-8000-000000000002', 'FULL', '2026-10-18T04:00:00Z', 0),
+            activity('00000000-0000-4000-8000-000000000003', 'CLOSED', '2026-10-17T04:00:00Z', 5),
+            activity('00000000-0000-4000-8000-000000000004', 'ENDED', '2026-10-16T04:00:00Z', 5),
+        ]
+        picked = core.select_next_activity(rows, NOW)
+        self.assertEqual(picked['kind'], 'full')
+        self.assertEqual(picked['activity']['id'], '00000000-0000-4000-8000-000000000002')
+
+    def test_closed_ended_only_is_none(self):
+        rows = [
+            activity('00000000-0000-4000-8000-000000000001', 'CLOSED', '2026-10-20T04:00:00Z', 5),
+            activity('00000000-0000-4000-8000-000000000002', 'ENDED', '2026-10-18T04:00:00Z', 5),
+        ]
+        self.assertEqual(core.select_next_activity(rows, NOW)['kind'], 'none')
+
+
+class DocLinkTest(unittest.TestCase):
+    def test_page_url_and_title(self):
+        source = 'DOC__src__Manual__ThirdPartyRepair.md'
+        self.assertEqual(core.doc_page_url(source),
+                         'https://pczafu.cn/handbook/Manual/ThirdPartyRepair.html')
+        self.assertIsNone(core.doc_page_url('CASE-000001'))
+        self.assertIsNone(core.doc_page_url('DOC__src__..__evil.md'))
+        self.assertEqual(core.doc_title('【电医技术文档】学校周边第三方维修点\n来源：x'), '学校周边第三方维修点')
+
+    def test_inline_links_only_for_cited_docs_and_never_case(self):
+        hits = [
+            {'source': 'DOC__src__Manual__ThirdPartyRepair.md', 'title': '学校周边第三方维修点',
+             'url': 'https://pczafu.cn/handbook/Manual/ThirdPartyRepair.html', 'content': ''},
+            {'source': 'CASE-000001', 'title': '案例', 'url': None, 'content': ''},
+        ]
+        answer = '可以先看《学校周边第三方维修点》，CASE-000001 里也有类似记录。'
+        block = core.inline_doc_links(answer, hits)
+        self.assertIn('《学校周边第三方维修点》 https://pczafu.cn/handbook/Manual/ThirdPartyRepair.html', block)
+        self.assertNotIn('github', block.lower())
+        self.assertNotIn('CASE-', block)
+        self.assertEqual(core.inline_doc_links('没有引用文档', hits), '')
+
+    def test_ambiguous_or_missing_mapping_skips_whole_link_block(self):
+        hits = [
+            {'source': 'DOC__src__A__Same.md', 'title': '同名文档', 'url': 'https://pczafu.cn/handbook/A/Same.html'},
+            {'source': 'DOC__src__B__Same.md', 'title': '同名文档', 'url': 'https://pczafu.cn/handbook/B/Same.html'},
+        ]
+        self.assertEqual(core.inline_doc_links('参考《同名文档》', hits), '')
+        broken = [{'source': 'DOC__src__X.md', 'title': '某文档', 'url': None}]
+        self.assertEqual(core.inline_doc_links('参考《某文档》', broken), '')
+        self.assertTrue(core.used_doc_hits('参考《某文档》', broken))
+
+    def test_collect_only_official_doc_hits(self):
+        items = [
+            {'source': 'DOC__src__Basics__Hardware.md', 'content': '【电医技术文档】硬件组成简介\n正文'},
+            {'source': 'CASE-000001', 'content': '案例正文'},
+        ]
+        hits = core.collect_doc_hits(items)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]['title'], '硬件组成简介')
+        self.assertEqual(hits[0]['url'], 'https://pczafu.cn/handbook/Basics/Hardware.html')
+
+
+class DecisionTest(unittest.TestCase):
+    def setUp(self):
+        self.available = {'kind': 'available', 'url': 'https://pczafu.cn/repair-activities/x', 'activity': {}}
+        self.full = {'kind': 'full', 'activity': {'_when': NOW, 'title': '活动'}}
+        self.recording = {'startDate': '2026-09-01', 'source': 'CONFIGURED', 'recording': True}
+        self.holiday = {'startDate': '2026-09-01', 'source': 'CONFIGURED', 'recording': False}
+
+    def test_available_has_button_no_count(self):
+        d = core.reply_service_decision(self.available, self.recording)
+        self.assertEqual(d['notice'], '')
+        self.assertEqual(d['activity_url'], 'https://pczafu.cn/repair-activities/x')
+        self.assertFalse(d['record'])
+
+    def test_full_counts_when_recording(self):
+        d = core.reply_service_decision(self.full, self.recording)
+        self.assertEqual(d['notice'], core.FULL_NOTICE)
+        self.assertIsNone(d['activity_url'])
+        self.assertTrue(d['record'])
+        self.assertFalse(core.reply_service_decision(self.full, self.holiday)['record'])
+
+    def test_none_records_or_uses_holiday_text(self):
+        d = core.reply_service_decision({'kind': 'none'}, self.recording)
+        self.assertIn('需求已被记录', d['notice'])
+        self.assertTrue(d['record'])
+        h = core.reply_service_decision({'kind': 'none'}, self.holiday)
+        self.assertEqual(h['notice'], core.HOLIDAY_TEXT)
+        self.assertFalse(h['record'])
+        unknown = core.reply_service_decision({'kind': 'none'}, None)
+        self.assertEqual(unknown['notice'], core.NO_ACTIVITY_UNKNOWN_NOTICE)
+        self.assertFalse(unknown['record'])
+
+    def test_api_error_never_counts(self):
+        d = core.reply_service_decision({'kind': 'error'}, self.recording)
+        self.assertEqual(d['notice'], core.ACTIVITY_UNAVAILABLE_NOTICE)
+        self.assertFalse(d['record'])
+
+    def test_keyboard_and_fallback_links(self):
+        keyboard = core.build_keyboard('https://pczafu.cn/repair-activities/x', core.DOCS_URL)
+        rows = keyboard['content']['rows']
+        self.assertEqual(len(rows), 2)
+        labels = [row['buttons'][0]['render_data']['label'] for row in rows]
+        self.assertEqual(labels, ['预约活动', '电医文档'])
+        self.assertEqual(rows[0]['buttons'][0]['action']['type'], 0)
+        self.assertEqual(rows[0]['buttons'][0]['action']['data'], 'https://pczafu.cn/repair-activities/x')
+        self.assertEqual(core.build_keyboard(None, None), None)
+        links = core.fallback_link_text('https://pczafu.cn/repair-activities/x', None)
+        self.assertIn('预约活动：https://pczafu.cn/repair-activities/x', links)
+
+    def test_holiday_reminder_windows(self):
+        self.assertEqual(core.holiday_reminder_window('2026-09-01'), ('2026-08-25', '2026-08-31'))
+        self.assertEqual(core.holiday_reminder_window('2027-02-28'), ('2027-02-14', '2027-02-20'))
+
+
+class ServiceStateTest(unittest.TestCase):
+    def test_activity_baseline_and_reset(self):
+        state = core.HospitalServiceState()
+        self.assertFalse(state.observe_activity_ids(['a', 'b']))
+        self.assertTrue(state.baseline_initialized)
+        state.record_demand('u1')
+        state.record_demand('u1')
+        state.record_demand('u2')
+        self.assertEqual(state.demand_count, 2)
+        # Existing IDs do not reset.
+        self.assertFalse(state.observe_activity_ids(['a', 'b']))
+        self.assertEqual(state.demand_count, 2)
+        # Newly observed non-deleted activity resets counter.
+        self.assertTrue(state.observe_activity_ids(['a', 'b', 'c']))
+        self.assertEqual(state.demand_count, 0)
+        # Removing an activity does not reset or lose baseline membership.
+        self.assertFalse(state.observe_activity_ids(['a', 'b', 'c']))
+        self.assertFalse(state.observe_activity_ids(['a', 'b']))
+        self.assertFalse(state.observe_activity_ids(['a', 'b', 'c']))
+
+    def test_popup_cooldown_per_origin_and_user(self):
+        state = core.HospitalServiceState()
+        self.assertTrue(state.claim_popup('g1', 'u1', 1000))
+        self.assertFalse(state.claim_popup('g1', 'u1', 4599))
+        self.assertTrue(state.claim_popup('g1', 'u1', 4600))
+        self.assertTrue(state.claim_popup('g2', 'u1', 4600))
+
+    def test_state_serialization_roundtrip(self):
+        state = core.HospitalServiceState()
+        state.observe_activity_ids(['a'])
+        state.record_demand('u1')
+        state.claim_popup('g', 'u', 100)
+        state.last_report_date = '2026-10-15'
+        restored = core.HospitalServiceState(state.to_dict())
+        self.assertEqual(restored.demand_count, 1)
+        self.assertEqual(restored.seen_activity_ids, {'a'})
+        self.assertEqual(restored.last_report_date, '2026-10-15')
+
+
+if __name__ == '__main__':
+    unittest.main()

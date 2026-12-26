@@ -204,7 +204,13 @@
       "backend_token": "",
       "context_limit": 80,
       "share_cases": true,
-      "auto_knowledge_enabled": true
+      "auto_knowledge_enabled": true,
+      "service_enabled": true,
+      "website_base_url": "https://pczafu.cn",
+      "management_sessions": [
+        "default_<BOT_APP_ID>:GroupMessage:<GROUP_OPENID_4>",
+        "default_<BOT_APP_ID>:GroupMessage:<GROUP_OPENID_5>"
+      ]
     },
     "astrbot_plugin_silent_filter": {
       "auto_reply_sessions": [
