@@ -157,9 +157,12 @@ class HospitalProactive(Star):
         release = event.get_extra('_hospital_proactive_release')
         if release: release()
 
-    def hospital_service(self):
+    def hospital_pc_plugin(self):
         meta = self.context.get_registered_star('astrbot_plugin_pc_hospital') if hasattr(self.context, 'get_registered_star') else None
-        plugin = getattr(meta, 'star_cls', None) if meta else None
+        return getattr(meta, 'star_cls', None) if meta else None
+
+    def hospital_service(self):
+        plugin = self.hospital_pc_plugin()
         return getattr(plugin, 'service', None) if plugin else None
 
     async def record_direct_reply(self, event, text):
@@ -318,6 +321,16 @@ class HospitalProactive(Star):
                     text = with_proactive_hint(with_disclaimer(answer))
                 if not direct_sent:
                     await asyncio.wait_for(event.send(event.plain_result(text)), timeout=25)
+                if direct_sent:
+                    pc_plugin = self.hospital_pc_plugin()
+                    if pc_plugin is not None and hasattr(pc_plugin, 'index'):
+                        pc_plugin.index.record_message(
+                            str(event.get_group_id()),
+                            'bot:' + str(event.message_obj.message_id),
+                            '机器人建议（不代表已实施）',
+                            text,
+                            kind='bot',
+                        )
                 if direct_sent or getattr(event,'_has_send_oper',False):
                     state=self.user(event)
                     state['messages'].append({'user':event.get_extra('_hospital_help_input','')[:800], 'assistant':text[:1000]})

@@ -249,6 +249,11 @@ class PcHospitalPlugin(Star):
         if not text:
             return
         composed=await self.service.build_reply(event,text)
+        non_plain=[c for c in result.chain if not isinstance(c,Plain)]
+        if non_plain:
+            final_text=self.service.finalize_text(composed,fallback=bool(composed.get('buttons')))
+            result.chain[:]=[*non_plain,Plain(final_text)]
+            return
         if composed.get('buttons'):
             final_text=self.service.finalize_text(composed,fallback=False)
             if await self.service.send_with_buttons(event,final_text,composed['buttons']):

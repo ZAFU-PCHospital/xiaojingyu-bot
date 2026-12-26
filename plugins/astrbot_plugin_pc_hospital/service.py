@@ -21,10 +21,10 @@ from .service_core import (
     holiday_reminder_window,
     inline_doc_links,
     reply_service_decision,
+    resolve_doc_references,
     select_next_activity,
     shanghai_date,
     shanghai_now,
-    used_doc_hits,
 )
 
 PROACTIVE_HINT = "`如需继续提问，请 @ 我`"
@@ -49,6 +49,8 @@ class HospitalService:
             raw = None
         self.state = HospitalServiceState(raw)
         self.job = None
+        self._report_retry_after = 0.0
+        self._reminder_retry_after = 0.0
 
     def enabled(self):
         return bool(self.config.get("service_enabled", True))
@@ -68,27 +70,38 @@ class HospitalService:
         try:
             tmp = self.state_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(self.state.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                tmp.chmod(0o600)
+            except OSError:
+                pass
             tmp.replace(self.state_path)
         except OSError as exc:
             logger.warning("hospital service state save failed: %s", type(exc).__name__)
 
-    def management_sessions(self):
-        configured = self.config.get("management_sessions") or []
-        if not configured:
-            path = Path(__file__).resolve().parents[2] / "config" / "astrbot_plugin_whale_features_config.json"
-            try:
-                data = json.loads(path.read_text(encoding="utf-8-sig"))
-                configured = data.get("management_sessions") or []
-            except (OSError, ValueError):
-                configured = []
+    @staticmethod
+    def _valid_sessions(values):
         result = []
-        for item in configured if isinstance(configured, list) else []:
+        for item in values if isinstance(values, list) else []:
             origin = str(item)
             parts = origin.split(":", 2)
             if len(parts) == 3 and parts[1] == "GroupMessage" and re.fullmatch(r"[0-9A-Fa-f]{32}", parts[2]):
                 if origin not in result:
                     result.append(origin)
         return result
+
+    def management_sessions(self):
+        configured = self.config.get("management_sessions") or []
+        result = self._valid_sessions(configured)
+        if result:
+            return result
+        if configured:
+            logger.warning("hospital service configured management_sessions invalid; falling back to whale_features")
+        path = Path(__file__).resolve().parents[2] / "config" / "astrbot_plugin_whale_features_config.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            return self._valid_sessions(data.get("management_sessions") or [])
+        except (OSError, ValueError):
+            return []
 
     async def _get_envelope(self, path):
         timeout = aiohttp.ClientTimeout(total=6)
@@ -182,7 +195,8 @@ class HospitalService:
             event.set_extra("_hospital_composed_reply", result)
             return result
         doc_hits = event.get_extra("_hospital_doc_hits") or []
-        doc_links = inline_doc_links(body, doc_hits)
+        doc_refs = resolve_doc_references(body, doc_hits)
+        doc_links = inline_doc_links(body, doc_hits) if doc_refs["usable"] else ""
         if doc_links:
             body += doc_links
         activity_url = None
@@ -195,7 +209,7 @@ class HospitalService:
             activity_url = decision.get("activity_url")
             if decision.get("record"):
                 self.record_demand(event)
-        docs_url = DOCS_URL if used_doc_hits(body, doc_hits) else None
+        docs_url = DOCS_URL if doc_refs["usable"] else None
         buttons = None
         if activity_url or docs_url:
             origin = str(event.unified_msg_origin)
@@ -247,7 +261,7 @@ class HospitalService:
                 "msg_id": msg_id,
                 "msg_seq": random.randint(1, 1_000_000_000),
             }
-            timeout = aiohttp.ClientTimeout(total=20)
+            timeout = aiohttp.ClientTimeout(total=10)
             async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
                 async with session.post(
                     f"{host}/v2/groups/{group_openid}/messages",
@@ -268,26 +282,26 @@ class HospitalService:
             logger.warning("hospital button send failed: %s", type(exc).__name__)
             return False
 
-    async def _send_management(self, body):
-        sessions = self.management_sessions()
+    async def _send_management(self, body, targets):
+        sessions = list(targets) if targets is not None else self.management_sessions()
         if not sessions:
             logger.warning("hospital service management sessions unavailable")
-            return 0
-        sent = 0
+            return []
         try:
             from data.plugins.astrbot_plugin_management_whale.announcements import send_once
         except Exception as exc:
             logger.warning("hospital service sender unavailable: %s", type(exc).__name__)
-            return 0
+            return []
+        accepted = []
         for origin in sessions:
             platform, kind, openid = origin.split(":", 2)
             try:
                 receipt = await send_once(self.plugin.context, platform, openid, body)
                 if receipt:
-                    sent += 1
+                    accepted.append(origin)
             except Exception as exc:
                 logger.warning("hospital service management send failed: %s", type(exc).__name__)
-        return sent
+        return accepted
 
     async def tick(self, now=None):
         if not self.enabled():
@@ -298,27 +312,67 @@ class HospitalService:
         calendar_ok = isinstance(calendar, dict) and isinstance(calendar.get("recording"), bool)
         local = shanghai_now(current)
         today = shanghai_date(current)
+        current_ts = current.timestamp()
         changed = False
-        if calendar_ok and calendar["recording"] and local.hour >= 21 and self.state.last_report_date != today:
-            body = f"当前累计待安排维修需求：{self.state.demand_count} 人"
-            await self._send_management(body)
-            self.state.last_report_date = today
+        if self.state.report_date != today:
+            self.state.report_date = today
+            self.state.report_done = set()
+            self._report_retry_after = 0.0
             changed = True
+        if self.state.reminder_date != today:
+            self.state.reminder_date = today
+            self.state.reminder_done = set()
+            self._reminder_retry_after = 0.0
+            changed = True
+
+        if (
+            calendar_ok
+            and calendar["recording"]
+            and local.hour >= 21
+            and current_ts >= self._report_retry_after
+        ):
+            targets = self.management_sessions()
+            pending = [x for x in targets if x not in self.state.report_done]
+            if not targets:
+                logger.warning("hospital service daily report skipped: no management session")
+                self._report_retry_after = current_ts + 300
+            elif pending:
+                body = f"当前累计待安排维修需求：{self.state.demand_count} 人"
+                accepted = await self._send_management(body, pending)
+                if accepted:
+                    self.state.report_done.update(accepted)
+                    changed = True
+                if any(x not in self.state.report_done for x in targets):
+                    self._report_retry_after = current_ts + 300
+                else:
+                    self._report_retry_after = 0.0
+
         if (
             calendar_ok
             and calendar.get("source") == "FALLBACK"
             and local.hour >= 9
-            and self.state.last_reminder_date != today
+            and current_ts >= self._reminder_retry_after
         ):
             window = holiday_reminder_window(str(calendar.get("startDate") or ""))
             if window and window[0] <= today <= window[1]:
-                body = (
-                    "【开学时间提醒】本学期开学时间尚未设置或已失效，"
-                    "请管理员前往 https://pczafu.cn/admin/settings 设置开学时间。"
-                )
-                await self._send_management(body)
-                self.state.last_reminder_date = today
-                changed = True
+                targets = self.management_sessions()
+                pending = [x for x in targets if x not in self.state.reminder_done]
+                if not targets:
+                    logger.warning("hospital service opening reminder skipped: no management session")
+                    self._reminder_retry_after = current_ts + 300
+                elif pending:
+                    body = (
+                        "【开学时间提醒】本学期开学时间尚未设置或已失效，"
+                        "请管理员前往 https://pczafu.cn/admin/settings 设置开学时间。"
+                    )
+                    accepted = await self._send_management(body, pending)
+                    if accepted:
+                        self.state.reminder_done.update(accepted)
+                        changed = True
+                    if any(x not in self.state.reminder_done for x in targets):
+                        self._reminder_retry_after = current_ts + 300
+                    else:
+                        self._reminder_retry_after = 0.0
         if changed:
             self._save()
 

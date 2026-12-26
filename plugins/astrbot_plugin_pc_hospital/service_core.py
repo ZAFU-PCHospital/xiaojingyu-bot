@@ -29,10 +29,13 @@ ACTIVITY_UNAVAILABLE_NOTICE = "暂时无法查询活动安排，请稍后查看�
 ACTUAL_BUTTON_LABEL_ACTIVITY = "预约活动"
 ACTUAL_BUTTON_LABEL_DOCS = "电医文档"
 
+SHOP_INTENT_RE = re.compile(
+    r"(维修店|维修点|电脑店|修理店|第三方维修|清灰店铺|百脑汇|去哪里修|去哪修|哪里修)"
+)
 REPAIR_REQUEST_RE = re.compile(
-    r"(清灰|换硅脂|硅脂|维修|修电脑|修一下|修理|能修|可以修|可不可以修|能帮忙修|帮忙修|"
+    r"(清灰|换硅脂|硅脂|维修(?!店|点)|修电脑|修一下|修理|能修|可以修|可不可以修|能帮忙修|帮忙修|"
     r"可以来|能来|蓝屏|黑屏|开不了机|开不机|无法开机|不开机|起不来|重启|死机|卡死|"
-    r"掉盘|找不到硬盘|重装系统|装系统|装驱动|维修店|维修点|电脑店|哪里修|去哪修|"
+    r"掉盘|找不到硬盘|重装系统|装系统|装驱动|"
     r"电脑.{0,8}(?:坏了|有问题|出问题|故障)|电脑故障|"
     r"下次.{0,8}(?:活动|值班)|(?:活动|值班).{0,8}(?:什么时候|时间|几点|几号)|"
     r"什么时候.{0,8}(?:活动|值班|可以来|能来))"
@@ -50,7 +53,11 @@ def shanghai_now(now=None):
 
 def is_repair_request(text):
     value = (text or "").strip()
-    return bool(value) and bool(REPAIR_REQUEST_RE.search(value))
+    if not value:
+        return False
+    if SHOP_INTENT_RE.search(value) and not re.search(r"(下次|活动|值班|预约)", value):
+        return False
+    return bool(REPAIR_REQUEST_RE.search(value))
 
 
 def parse_iso(value):
@@ -86,11 +93,16 @@ def doc_page_url(source):
     return f"{ORIGIN}/handbook/{'/'.join(quote(part, safe='') for part in parts)}.html"
 
 
+def normalize_doc_title(value):
+    text = re.sub(r"[*_`~]", "", str(value or ""))
+    return " ".join(text.split()).strip("《》")[:120]
+
+
 def doc_title(content):
     match = re.search(r"【电医技术文档】\s*([^\r\n]+)", content or "")
     if not match:
         return ""
-    return match.group(1).strip()[:120]
+    return normalize_doc_title(match.group(1))
 
 
 def collect_doc_hits(items):
@@ -103,48 +115,68 @@ def collect_doc_hits(items):
             continue
         if source in hits:
             continue
-        title = str(item.get("title") or doc_title(item.get("content", ""))).strip()
+        title = normalize_doc_title(item.get("title") or doc_title(item.get("content", "")))
         if not title:
             continue
         hits[source] = {
             "source": source,
-            "title": title[:120],
+            "title": title,
             "url": doc_page_url(source),
             "content": str(item.get("content", ""))[:4000],
         }
     return list(hits.values())
 
 
-def used_doc_hits(answer, doc_hits):
+def resolve_doc_references(answer, doc_hits):
+    """Resolve explicitly cited DOC titles; any ambiguity/broken mapping makes the block unusable."""
     text = answer or ""
     by_title = {}
     for hit in doc_hits or []:
-        title = (hit.get("title") or "").strip()
+        title = normalize_doc_title(hit.get("title"))
         if title:
             by_title.setdefault(title, []).append(hit)
-    used = []
-    for title, group in by_title.items():
+    matched = []
+    for title in by_title:
+        if f"《{title}》" in text or (len(title) >= 5 and title in text):
+            matched.append(title)
+    if not matched:
+        return {"hits": [], "usable": False}
+    usable = True
+    hits = []
+    for title in matched:
+        group = by_title[title]
         if len(group) != 1:
-            continue  # ambiguous title: do not guess
-        if title in text or f"《{title}》" in text:
-            used.append(group[0])
-    return used
+            usable = False
+            continue
+        hit = dict(group[0])
+        hit["title"] = title
+        if not hit.get("url"):
+            usable = False
+        hits.append(hit)
+    if not usable:
+        return {"hits": [], "usable": False}
+    return {"hits": hits, "usable": True}
+
+
+def used_doc_hits(answer, doc_hits):
+    resolved = resolve_doc_references(answer, doc_hits)
+    return resolved["hits"] if resolved["usable"] else []
 
 
 def inline_doc_links(answer, doc_hits):
     """Return `参考文档` block only when every cited doc maps cleanly; else empty."""
     try:
-        used = used_doc_hits(answer, doc_hits)
-        if not used:
+        resolved = resolve_doc_references(answer, doc_hits)
+        if not resolved["usable"]:
             return ""
         links = []
         seen = set()
-        for hit in used:
-            title = (hit.get("title") or "").strip()
-            url = hit.get("url")
-            if not title or not url or url in seen:
-                if not url:
-                    return ""
+        for hit in resolved["hits"]:
+            title = hit["title"]
+            url = hit["url"]
+            if not title or not url:
+                return ""
+            if url in seen:
                 continue
             seen.add(url)
             if url not in (answer or ""):
@@ -201,7 +233,7 @@ def select_next_activity(rows, now=None):
         url = activity_page_url(activity_id)
         status = row.get("status")
         when = parse_iso(row.get("activityAt"))
-        if not url or status not in VALID_ACTIVITY_STATUSES or when is None:
+        if not url or status not in VALID_ACTIVITY_STATUSES or when is None or when < current:
             continue
         remaining = row.get("remaining")
         if type(remaining) is not int:
@@ -222,7 +254,11 @@ def select_next_activity(rows, now=None):
     if upcoming_available:
         chosen = pick(upcoming_available)
         return {"kind": "available", "activity": chosen, "url": chosen["_url"], "status": "UPCOMING"}
-    full = [x for x in valid if x["status"] == "FULL"]
+    full = [
+        x for x in valid
+        if x["status"] == "FULL"
+        or (x["status"] in ("OPEN", "UPCOMING") and x["_remaining"] <= 0)
+    ]
     if full:
         chosen = pick(full)
         return {"kind": "full", "activity": chosen, "url": None, "status": "FULL"}
@@ -319,8 +355,12 @@ class HospitalServiceState:
                     self.button_popups[str(key)] = float(val)
                 except (TypeError, ValueError):
                     continue
-        self.last_report_date = data.get("last_report_date") if isinstance(data.get("last_report_date"), str) else None
-        self.last_reminder_date = data.get("last_reminder_date") if isinstance(data.get("last_reminder_date"), str) else None
+        self.report_date = data.get("report_date") if isinstance(data.get("report_date"), str) else None
+        done = data.get("report_done")
+        self.report_done = {str(x) for x in done} if isinstance(done, list) else set()
+        self.reminder_date = data.get("reminder_date") if isinstance(data.get("reminder_date"), str) else None
+        done = data.get("reminder_done")
+        self.reminder_done = {str(x) for x in done} if isinstance(done, list) else set()
 
     def to_dict(self):
         return {
@@ -328,8 +368,10 @@ class HospitalServiceState:
             "seen_activity_ids": sorted(self.seen_activity_ids),
             "demand_users": sorted(self.demand_users),
             "button_popups": self.button_popups,
-            "last_report_date": self.last_report_date,
-            "last_reminder_date": self.last_reminder_date,
+            "report_date": self.report_date,
+            "report_done": sorted(self.report_done),
+            "reminder_date": self.reminder_date,
+            "reminder_done": sorted(self.reminder_done),
         }
 
     @property

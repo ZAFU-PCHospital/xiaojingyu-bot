@@ -128,10 +128,12 @@ class ServiceRuntimeTest(unittest.TestCase):
 
     def test_tick_daily_report_and_reminder(self):
         sent = []
+        targets = ['default:GroupMessage:' + 'A' * 32, 'default:GroupMessage:' + 'B' * 32]
+        self.service.management_sessions = lambda: list(targets)
 
-        async def fake_send(body):
-            sent.append(body)
-            return 1
+        async def fake_send(body, pending):
+            sent.append((body, list(pending)))
+            return list(pending)
 
         self.service._send_management = fake_send
         state = self.service.state
@@ -147,13 +149,13 @@ class ServiceRuntimeTest(unittest.TestCase):
         self.service.evaluate = fake_eval
         # 21:00 Asia/Shanghai = 13:00 UTC on Oct 15 (recording true)
         self.arun(self.service.tick(datetime(2026, 10, 15, 13, tzinfo=timezone.utc)))
-        self.assertEqual(sent, ['当前累计待安排维修需求：2 人'])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], '当前累计待安排维修需求：2 人')
+        self.assertEqual(sent[0][1], targets)
         self.arun(self.service.tick(datetime(2026, 10, 15, 13, 5, tzinfo=timezone.utc)))
         self.assertEqual(len(sent), 1)
 
         sent.clear()
-        self.service.state.last_reminder_date = None
-
         async def fallback_aug(now=None):
             return {'next': {'kind': 'none'}, 'calendar': {'startDate': '2026-09-01', 'source': 'FALLBACK', 'recording': False}}
 
@@ -161,11 +163,10 @@ class ServiceRuntimeTest(unittest.TestCase):
         # Aug 26 09:00 Shanghai = 01:00 UTC -> in Aug25-31 reminder window; no demand report during holiday.
         self.arun(self.service.tick(datetime(2026, 8, 26, 1, tzinfo=timezone.utc)))
         self.assertEqual(len(sent), 1)
-        self.assertIn('开学时间提醒', sent[0])
-        self.assertIn('https://pczafu.cn/admin/settings', sent[0])
+        self.assertIn('开学时间提醒', sent[0][0])
+        self.assertIn('https://pczafu.cn/admin/settings', sent[0][0])
         # Configured start stops reminder.
         sent.clear()
-        self.service.state.last_reminder_date = None
 
         async def configured(now=None):
             return {'next': {'kind': 'none'}, 'calendar': {'startDate': '2026-09-01', 'source': 'CONFIGURED', 'recording': False}}
@@ -173,6 +174,37 @@ class ServiceRuntimeTest(unittest.TestCase):
         self.service.evaluate = configured
         self.arun(self.service.tick(datetime(2026, 8, 26, 1, tzinfo=timezone.utc)))
         self.assertEqual(sent, [])
+
+    def test_tick_retries_failed_or_partial_management_delivery(self):
+        targets = ['default:GroupMessage:' + 'C' * 32, 'default:GroupMessage:' + 'D' * 32]
+        self.service.management_sessions = lambda: list(targets)
+        calls = []
+
+        async def partial(body, pending):
+            calls.append(list(pending))
+            return pending[:1]
+
+        self.service._send_management = partial
+        state = self.service.state
+        state.baseline_initialized = True
+        state.demand_users = {'u1'}
+
+        async def recording(now=None):
+            return {'next': {'kind': 'none'},
+                    'calendar': {'startDate': '2026-09-01', 'source': 'CONFIGURED', 'recording': True}}
+
+        self.service.evaluate = recording
+        t0 = datetime(2026, 10, 15, 13, tzinfo=timezone.utc)
+        self.arun(self.service.tick(t0))
+        self.assertEqual(calls, [targets])
+        self.assertEqual(state.report_done, {targets[0]})
+        # Immediate retry is throttled.
+        self.arun(self.service.tick(datetime(2026, 10, 15, 13, 1, tzinfo=timezone.utc)))
+        self.assertEqual(len(calls), 1)
+        # After retry interval only failed target is retried.
+        self.arun(self.service.tick(datetime(2026, 10, 15, 13, 6, tzinfo=timezone.utc)))
+        self.assertEqual(calls[-1], [targets[1]])
+        self.assertEqual(state.report_done, set(targets))
 
     def test_activity_reset_clears_users_and_saved_state(self):
         state = self.service.state

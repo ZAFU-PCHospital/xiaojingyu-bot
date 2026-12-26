@@ -33,7 +33,8 @@ class RepairIntentTest(unittest.TestCase):
             self.assertTrue(core.is_repair_request(text), text)
 
     def test_plain_chat_is_not_request(self):
-        for text in ['今天天气不错', '刚刚那个梗好笑', '谢谢']:
+        for text in ['今天天气不错', '刚刚那个梗好笑', '谢谢',
+                     '学校附近有推荐的维修店吗', '清灰店铺推荐一个', '去哪修电脑']:
             self.assertFalse(core.is_repair_request(text), text)
 
 
@@ -69,6 +70,22 @@ class ActivitySelectionTest(unittest.TestCase):
             activity('00000000-0000-4000-8000-000000000002', 'FULL', '2026-10-18T04:00:00Z', 0),
             activity('00000000-0000-4000-8000-000000000003', 'CLOSED', '2026-10-17T04:00:00Z', 5),
             activity('00000000-0000-4000-8000-000000000004', 'ENDED', '2026-10-16T04:00:00Z', 5),
+        ]
+        picked = core.select_next_activity(rows, NOW)
+        self.assertEqual(picked['kind'], 'full')
+        self.assertEqual(picked['activity']['id'], '00000000-0000-4000-8000-000000000002')
+
+    def test_ignores_past_activities(self):
+        rows = [
+            activity('00000000-0000-4000-8000-000000000001', 'OPEN', '2026-10-14T04:00:00Z', 3),
+            activity('00000000-0000-4000-8000-000000000002', 'FULL', '2026-10-13T04:00:00Z', 0),
+        ]
+        self.assertEqual(core.select_next_activity(rows, NOW)['kind'], 'none')
+
+    def test_open_or_upcoming_with_zero_remaining_counts_as_full(self):
+        rows = [
+            activity('00000000-0000-4000-8000-000000000001', 'OPEN', '2026-10-20T04:00:00Z', 0),
+            activity('00000000-0000-4000-8000-000000000002', 'UPCOMING', '2026-10-18T04:00:00Z', 0),
         ]
         picked = core.select_next_activity(rows, NOW)
         self.assertEqual(picked['kind'], 'full')
@@ -112,7 +129,23 @@ class DocLinkTest(unittest.TestCase):
         self.assertEqual(core.inline_doc_links('参考《同名文档》', hits), '')
         broken = [{'source': 'DOC__src__X.md', 'title': '某文档', 'url': None}]
         self.assertEqual(core.inline_doc_links('参考《某文档》', broken), '')
-        self.assertTrue(core.used_doc_hits('参考《某文档》', broken))
+        self.assertEqual(core.used_doc_hits('参考《某文档》', broken), [])
+        self.assertFalse(core.resolve_doc_references('参考《某文档》', broken)['usable'])
+
+    def test_mixed_ambiguous_title_suppresses_whole_link_block(self):
+        hits = [
+            {'source': 'DOC__src__A__Same.md', 'title': '同名文档', 'url': 'https://pczafu.cn/handbook/A/Same.html'},
+            {'source': 'DOC__src__B__Same.md', 'title': '同名文档', 'url': 'https://pczafu.cn/handbook/B/Same.html'},
+            {'source': 'DOC__src__Manual__Rules.md', 'title': '维修守则', 'url': 'https://pczafu.cn/handbook/Manual/Rules.html'},
+        ]
+        self.assertEqual(core.inline_doc_links('参考《同名文档》和《维修守则》', hits), '')
+        self.assertEqual(core.used_doc_hits('参考《同名文档》和《维修守则》', hits), [])
+
+    def test_markdown_title_normalization(self):
+        hits = [{'source': 'DOC__src__Manual__Rules.md', 'title': '**维修守则**',
+                 'url': 'https://pczafu.cn/handbook/Manual/Rules.html'}]
+        self.assertIn('《维修守则》 https://pczafu.cn/handbook/Manual/Rules.html',
+                      core.inline_doc_links('请遵守《维修守则》。', hits))
 
     def test_collect_only_official_doc_hits(self):
         items = [
@@ -175,7 +208,7 @@ class DecisionTest(unittest.TestCase):
 
     def test_holiday_reminder_windows(self):
         self.assertEqual(core.holiday_reminder_window('2026-09-01'), ('2026-08-25', '2026-08-31'))
-        self.assertEqual(core.holiday_reminder_window('2027-02-28'), ('2027-02-14', '2027-02-20'))
+        self.assertEqual(core.holiday_reminder_window('2027-02-27'), ('2027-02-13', '2027-02-19'))
 
 
 class ServiceStateTest(unittest.TestCase):
@@ -210,11 +243,17 @@ class ServiceStateTest(unittest.TestCase):
         state.observe_activity_ids(['a'])
         state.record_demand('u1')
         state.claim_popup('g', 'u', 100)
-        state.last_report_date = '2026-10-15'
+        state.report_date = '2026-10-15'
+        state.report_done = {'g1'}
+        state.reminder_date = '2026-08-26'
+        state.reminder_done = {'g2'}
         restored = core.HospitalServiceState(state.to_dict())
         self.assertEqual(restored.demand_count, 1)
         self.assertEqual(restored.seen_activity_ids, {'a'})
-        self.assertEqual(restored.last_report_date, '2026-10-15')
+        self.assertEqual(restored.report_date, '2026-10-15')
+        self.assertEqual(restored.report_done, {'g1'})
+        self.assertEqual(restored.reminder_date, '2026-08-26')
+        self.assertEqual(restored.reminder_done, {'g2'})
 
 
 if __name__ == '__main__':
