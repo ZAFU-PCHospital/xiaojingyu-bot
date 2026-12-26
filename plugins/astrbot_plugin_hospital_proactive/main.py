@@ -15,6 +15,89 @@ from .core import DECISION_PROMPT, READ_TOOLS, SILENT, classify, parse_decision
 
 FLAG = '_hospital_proactive_candidate'
 RESOLVED = '[WHALE_RESOLVED]'
+PROACTIVE_HINT = '`如需继续提问，请 @ 我`'
+
+
+def interval_open(last_at, now, interval):
+    return interval <= 0 or last_at <= 0 or now - last_at >= interval
+
+
+def with_proactive_hint(text):
+    text = (text or '').rstrip()
+    if text.endswith(PROACTIVE_HINT):
+        return text
+    return (text + '\n\n' if text else '') + PROACTIVE_HINT
+
+
+_CANDIDATE_PREFIX = '【自动候选，用户没有实际@'
+_DECISION_ACTIONS = {'answer', 'skip', 'resolved', 'silent'}
+
+
+def _content_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return ''.join(str(x.get('text', '')) if isinstance(x, dict) else str(x) for x in content)
+    return ''
+
+
+def _replace_content(ctx, text):
+    value = dict(ctx)
+    if isinstance(ctx.get('content'), list):
+        value['content'] = [{'type': 'text', 'text': text}]
+    else:
+        value['content'] = text
+    return value
+
+
+def _raw_decision(text):
+    value = None
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError):
+        decoder = json.JSONDecoder()
+        for index, char in enumerate(text or ''):
+            if char != '{':
+                continue
+            try:
+                candidate, _ = decoder.raw_decode(text[index:])
+            except ValueError:
+                continue
+            if isinstance(candidate, dict) and set(candidate) <= {'action', 'answer'} and candidate.get('action') in _DECISION_ACTIONS:
+                value = candidate
+                break
+    if isinstance(value, dict) and set(value) <= {'action', 'answer'} and value.get('action') in _DECISION_ACTIONS:
+        answer = value.get('answer', '')
+        return value.get('action'), answer if isinstance(answer, str) else ''
+    return None
+
+
+def sanitize_contexts(contexts):
+    """清理历史中的主动回复协议 JSON 与合成候选提示，避免正常回复模仿。"""
+    if not isinstance(contexts, list):
+        return
+    cleaned = []
+    for ctx in contexts:
+        if not isinstance(ctx, dict):
+            cleaned.append(ctx)
+            continue
+        role = ctx.get('role')
+        text = _content_text(ctx.get('content'))
+        if role == 'user' and text.startswith(_CANDIDATE_PREFIX):
+            end = text.find('】')
+            if end >= 0:
+                cleaned.append(_replace_content(ctx, text[end + 1:].lstrip('\n')))
+                continue
+        if role == 'assistant':
+            decision = _raw_decision(text)
+            if decision:
+                action, answer = decision
+                if action == 'answer' and answer.strip():
+                    cleaned.append(_replace_content(ctx, answer.strip()))
+                continue
+        cleaned.append(ctx)
+    contexts[:] = cleaned
+
 
 @register('astrbot_plugin_hospital_proactive', 'Xiaoyuan', '三分类候选、主模型明确决定是否发送；@独立保留', '0.3.0')
 class HospitalProactive(Star):
@@ -50,25 +133,50 @@ class HospitalProactive(Star):
     def enabled(self, event):
         return bool(self.config.get('enabled', False) and event.unified_msg_origin in self.config.get('enabled_sessions', []))
 
+    def reply_interval(self):
+        try: return max(0, int(self.config.get('user_reply_interval_seconds', 3600)))
+        except (TypeError, ValueError): return 3600
+
     @staticmethod
     def addressed(event):
         return any(isinstance(x, At) and str(x.qq) == str(event.get_self_id()) for x in event.get_messages())
 
     def user(self, event):
         now = time.monotonic()
-        self.users = {k:v for k,v in self.users.items() if now-v['touched'] < 900 or v['lock'].locked()}
+        self.users = {k:v for k,v in self.users.items() if now-v['touched'] < max(900, self.reply_interval()) or v['lock'].locked()}
         key = (event.unified_msg_origin, str(event.get_sender_id()))
         if key not in self.users:
             if len(self.users) >= 1000:
                 idle = next((k for k,v in self.users.items() if not v['lock'].locked()), None)
                 if idle is not None: del self.users[idle]
-            self.users[key] = {'until':0, 'context_until':0, 'touched':now, 'messages':deque(maxlen=4), 'lock':asyncio.Lock()}
+            self.users[key] = {'until':0, 'context_until':0, 'last_proactive_at':0, 'touched':now, 'messages':deque(maxlen=4), 'lock':asyncio.Lock()}
         self.users[key]['touched'] = now
         return self.users[key]
 
     def finish(self, event):
         release = event.get_extra('_hospital_proactive_release')
         if release: release()
+
+    def hospital_pc_plugin(self):
+        meta = self.context.get_registered_star('astrbot_plugin_pc_hospital') if hasattr(self.context, 'get_registered_star') else None
+        return getattr(meta, 'star_cls', None) if meta else None
+
+    def hospital_service(self):
+        plugin = self.hospital_pc_plugin()
+        return getattr(plugin, 'service', None) if plugin else None
+
+    async def record_direct_reply(self, event, text):
+        if not self.enabled(event):
+            return
+        state = self.user(event)
+        if not event.get_extra('_hospital_proactive_replied', False):
+            state['messages'].append({'user': event.get_extra('_hospital_help_input', '')[:800], 'assistant': text[:1000]})
+            state['context_until'] = time.monotonic() + self.config.get('help_ttl_seconds', 600)
+            state['until'] = state['context_until'] if event.get_extra('_hospital_proactive_approved') else 0
+            event.set_extra('_hospital_proactive_replied', True)
+        if event.get_extra(FLAG, False):
+            self.count(_origin=event.unified_msg_origin, replies=1)
+        self.finish(event)
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=1100)
     async def consider(self, event: AstrMessageEvent):
@@ -90,6 +198,9 @@ class HospitalProactive(Star):
         except TimeoutError: self.count(limit_user_queue=1); return
         handed_off, acquired_agent = False, False
         try:
+            if not interval_open(state.get('last_proactive_at', 0), time.monotonic(), self.reply_interval()):
+                self.count(_origin=event.unified_msg_origin,limit_user_interval=1)
+                self.trace(event,'route','user_interval'); return
             normalized=''.join(text.casefold().split())
             if normalized and state.get('last_answered_text')==normalized and state.get('last_answered_until',0)>time.monotonic():
                 self.count(_origin=event.unified_msg_origin,skip_repeat=1)
@@ -150,6 +261,8 @@ class HospitalProactive(Star):
 
     @filter.on_llm_request(priority=1200)
     async def prepare(self, event: AstrMessageEvent, req):
+        if self.enabled(event):
+            sanitize_contexts(req.contexts)
         if not event.get_extra(FLAG, False): return
         req.system_prompt = (req.system_prompt or '')+'\n\n'+DECISION_PROMPT
         sender=getattr(getattr(event.message_obj,'sender',None),'nickname','') or '当前发言者'
@@ -192,16 +305,40 @@ class HospitalProactive(Star):
             # Reserve before awaiting so concurrent messages cannot exceed the limit.
             window.append(now)
             try:
-                from data.plugins.astrbot_plugin_pc_hospital.policy import with_disclaimer
-                text=with_disclaimer(answer)
-                await asyncio.wait_for(event.send(event.plain_result(text)),timeout=25)
-                if getattr(event,'_has_send_oper',False):
+                service = self.hospital_service()
+                direct_sent = False
+                if service is not None:
+                    composed = await service.build_reply(event, answer)
+                    if composed.get('buttons'):
+                        text = service.finalize_text(composed, fallback=False, proactive=True)
+                        direct_sent = await service.send_with_buttons(event, text, composed['buttons'])
+                        if not direct_sent:
+                            text = service.finalize_text(composed, fallback=True, proactive=True)
+                    else:
+                        text = service.finalize_text(composed, proactive=True)
+                else:
+                    from data.plugins.astrbot_plugin_pc_hospital.policy import with_disclaimer
+                    text = with_proactive_hint(with_disclaimer(answer))
+                if not direct_sent:
+                    await asyncio.wait_for(event.send(event.plain_result(text)), timeout=25)
+                if direct_sent:
+                    pc_plugin = self.hospital_pc_plugin()
+                    if pc_plugin is not None and hasattr(pc_plugin, 'index'):
+                        pc_plugin.index.record_message(
+                            str(event.get_group_id()),
+                            'bot:' + str(event.message_obj.message_id),
+                            '机器人建议（不代表已实施）',
+                            text,
+                            kind='bot',
+                        )
+                if direct_sent or getattr(event,'_has_send_oper',False):
                     state=self.user(event)
                     state['messages'].append({'user':event.get_extra('_hospital_help_input','')[:800], 'assistant':text[:1000]})
                     state['context_until']=time.monotonic()+self.config.get('help_ttl_seconds',600)
                     state['until']=state['context_until']
                     state['last_answered_text']=''.join(event.get_extra('_hospital_help_input','').casefold().split())
                     state['last_answered_until']=time.monotonic()+600
+                    state['last_proactive_at']=time.monotonic()
                     event.set_extra('_hospital_proactive_replied',True)
                     self.count(_origin=event.unified_msg_origin,replies=1)
                     self.trace(event,'direct_send','submitted')
