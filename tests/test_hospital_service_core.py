@@ -32,10 +32,61 @@ class RepairIntentTest(unittest.TestCase):
         for text in ['可以来清灰吗？', '下次活动是什么时候', '可以换硅脂吗', '电脑蓝屏了怎么办']:
             self.assertTrue(core.is_repair_request(text), text)
 
+    def test_examples_duty_and_activity(self):
+        for text in ['佬们，A区的电脑医院还待客吗？', 'A区电脑医院今天值班吗？', 'A区电脑医院还开吗？',
+                     '今天有维修活动吗？']:
+            self.assertTrue(core.is_repair_request(text), text)
+
     def test_plain_chat_is_not_request(self):
         for text in ['今天天气不错', '刚刚那个梗好笑', '谢谢',
                      '学校附近有推荐的维修店吗', '清灰店铺推荐一个', '去哪修电脑']:
             self.assertFalse(core.is_repair_request(text), text)
+
+    def test_shop_intent_and_regex_intent_labels(self):
+        for text in ['学校附近有推荐的维修店吗', '清灰店铺推荐一个', '去哪修电脑', '修电脑的地方在哪']:
+            self.assertTrue(core.shop_intent(text), text)
+            self.assertEqual(core.regex_intent(text), {'service': False, 'shop': True})
+        self.assertEqual(core.regex_intent('佬们，A区的电脑医院还待客吗？'),
+                         {'service': True, 'shop': False})
+        self.assertEqual(core.regex_intent('今天天气不错'), {'service': False, 'shop': False})
+        self.assertEqual(core.regex_intent('学校开放日今天开放吗'), {'service': False, 'shop': False})
+        self.assertTrue(core.is_repair_request('修电脑的话可以来吗'))
+        self.assertFalse(core.shop_intent('修电脑的话可以来吗'))
+
+    def test_merge_intent_keeps_regex_hits_and_accepts_mixed_labels(self):
+        self.assertEqual(core.merge_intent({'service': False, 'shop': False},
+                                           {'service': True, 'shop': False}),
+                         {'service': True, 'shop': False})
+        self.assertEqual(core.merge_intent({'service': True, 'shop': True},
+                                           {'service': False, 'shop': False}),
+                         {'service': True, 'shop': True})
+        self.assertEqual(core.merge_intent(None, {'service': False, 'shop': True}),
+                         {'service': False, 'shop': True})
+
+
+class IntentResponseTest(unittest.TestCase):
+    def test_parse_valid_json_and_fenced(self):
+        self.assertEqual(core.parse_intent_response('{"service":true,"shop":false}'),
+                         {'service': True, 'shop': False})
+        self.assertEqual(core.parse_intent_response('```json\n{"service":false,"shop":true}\n```'),
+                         {'service': False, 'shop': True})
+        self.assertEqual(core.parse_intent_response('{"service":false,"shop":false}'),
+                         {'service': False, 'shop': False})
+
+    def test_invalid_response_raises(self):
+        for raw in ['', 'yes', '{"service":"true","shop":false}', '{"service":true}']:
+            with self.assertRaises(ValueError):
+                core.parse_intent_response(raw)
+
+    def test_payload_limits_text_and_requests_json(self):
+        payload = core.intent_payload(core.DEFAULT_INTENT_MODEL, '电脑医院' * 400)
+        self.assertEqual(payload['model'], core.DEFAULT_INTENT_MODEL)
+        self.assertEqual(core.normalize_intent_model('cn:hy3'), core.DEFAULT_INTENT_MODEL)
+        self.assertEqual(payload['max_tokens'], 32)
+        self.assertEqual(payload['temperature'], 0)
+        content = payload['messages'][0]['content']
+        self.assertIn('输出严格 JSON 对象', content)
+        self.assertLess(len(content), 1000)
 
 
 class ActivitySelectionTest(unittest.TestCase):

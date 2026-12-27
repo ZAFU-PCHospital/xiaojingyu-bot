@@ -7,6 +7,10 @@
   "share_cases": {"description":"已启用客服群共享脱敏案例正文；原始聊天、来源证据和文件仍按群隔离","type":"bool","default":false},
   "auto_knowledge_enabled": {"description":"自动整理已启用客服群的技术案例（后台静默处理）","type":"bool","default":false},
   "service_enabled": {"description":"启用活动/校历查询、需求计数与每日提醒","type":"bool","default":true},
+  "service_intent_enabled": {"description":"启用 AI 维修/值班/维修店意图分类；失败或关闭时退回内置正则","type":"bool","default":true},
+  "service_intent_model": {"description":"意图分类模型（兼容 OpenAI Chat Completions 网关）","type":"string","default":"global:hy4.1-flash"},
+  "service_intent_timeout_seconds": {"description":"意图分类超时秒数；超时或失败时退回内置正则","type":"int","default":5},
+  "service_intent_private_config_path": {"description":"意图分类网关凭证文件（含 base_url 与 api_key）；留空读取 proactive 插件凭证","type":"string","default":""},
   "website_base_url": {"description":"官网源地址","type":"string","default":"https://pczafu.cn"},
   "management_sessions": {"description":"接收每日需求反馈与开学时间提醒的管理群完整会话；留空则读取 whale_features 配置","type":"list","default":[]}
 }

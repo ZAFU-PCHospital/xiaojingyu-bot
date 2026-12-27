@@ -161,7 +161,7 @@
         "default_<BOT_APP_ID>:GroupMessage:<GROUP_OPENID_2>",
         "default_<BOT_APP_ID>:GroupMessage:<GROUP_OPENID_3>"
       ],
-      "model": "cn:hy3",
+      "model": "global:hy4.1-flash",
       "help_ttl_seconds": 600,
       "user_reply_interval_seconds": 3600,
       "daily_classifier_limit": 0,
@@ -206,6 +206,10 @@
       "share_cases": true,
       "auto_knowledge_enabled": true,
       "service_enabled": true,
+      "service_intent_enabled": true,
+      "service_intent_model": "global:hy4.1-flash",
+      "service_intent_timeout_seconds": 5,
+      "service_intent_private_config_path": "",
       "website_base_url": "https://pczafu.cn",
       "management_sessions": [
         "default_<BOT_APP_ID>:GroupMessage:<GROUP_OPENID_4>",
