@@ -14,12 +14,7 @@ from .auto_knowledge import AutoKnowledge
 from .policy import DISCLAIMER,with_disclaimer
 from .question_context import QUESTION_CONTEXT_RULE,REPAIR_SHOP_RULE,question_material
 from .service import HospitalService
-from .service_core import activity_summary, calendar_summary, collect_doc_hits, is_repair_request
-
-
-def _shop_intent(text):
-    text = text or ''
-    return any(x in text for x in ('维修店', '维修点', '电脑店', '修电脑的', '哪里修', '去哪修', '去哪里修', '修理店', '第三方维修'))
+from .service_core import activity_summary, calendar_summary, collect_doc_hits
 
 
 def _raw_proactive_decision(text):
@@ -164,12 +159,17 @@ class PcHospitalPlugin(Star):
         rows=self.knowledge.source_snapshot(event) if is_admin and self.knowledge.enabled() else self.index.recent(event.get_group_id(),24)
         recent,material=question_material(rows)
         plain=' '.join(p.text for p in event.get_messages() if isinstance(p,Plain)).strip()
-        repair_request = is_repair_request(plain)
+        intent = event.get_extra('_hospital_intent_result')
+        if not isinstance(intent, dict):
+            intent = await self.service.classify_intent(plain)
+            event.set_extra('_hospital_intent_result', intent)
+        repair_request = bool(intent.get('service'))
+        shop_request = bool(intent.get('shop'))
         event.set_extra('_hospital_repair_request', repair_request)
         if repair_request and self.service.enabled() and event.get_extra('_hospital_service_context') is None:
             event.set_extra('_hospital_service_context', await self.service.evaluate())
         req.system_prompt=(req.system_prompt or '')+'\n\n'+QUESTION_CONTEXT_RULE
-        if _shop_intent(plain):
+        if shop_request:
             req.system_prompt += '\n\n'+REPAIR_SHOP_RULE
         image_ids={x['message_id'] for x in recent}
         image_ids.update(str(p.id) for p in event.get_messages() if isinstance(p,Reply))
@@ -184,7 +184,7 @@ class PcHospitalPlugin(Star):
             if len(query) < 8:
                 query = (query + ' ' + material[-700:])[:180]
             queries = [query]
-            if _shop_intent(plain):
+            if shop_request:
                 queries.append('学校周边第三方维修点')
             matches = []
             seen = set()

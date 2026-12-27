@@ -5,6 +5,7 @@ import asyncio
 import json
 import random
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,6 +21,11 @@ from .service_core import (
     fallback_link_text,
     holiday_reminder_window,
     inline_doc_links,
+    intent_payload,
+    merge_intent,
+    normalize_intent_model,
+    parse_intent_response,
+    regex_intent,
     reply_service_decision,
     resolve_doc_references,
     select_next_activity,
@@ -28,6 +34,7 @@ from .service_core import (
 )
 
 PROACTIVE_HINT = "`如需继续提问，请 @ 我`"
+INTENT_FAILURE_BACKOFF_SECONDS = 60
 
 
 class HospitalService:
@@ -51,6 +58,24 @@ class HospitalService:
         self.job = None
         self._report_retry_after = 0.0
         self._reminder_retry_after = 0.0
+        self.intent_enabled = bool(self.config.get("service_intent_enabled", True))
+        self.intent_model = normalize_intent_model(
+            self.config.get("service_intent_model") or ""
+        )
+        try:
+            self.intent_timeout = max(1, min(30, int(self.config.get("service_intent_timeout_seconds", 5))))
+        except (TypeError, ValueError):
+            self.intent_timeout = 5
+        override = self.config.get("service_intent_private_config_path")
+        if isinstance(override, str) and override.strip():
+            self.intent_credentials_path = Path(override)
+        else:
+            self.intent_credentials_path = (
+                Path(__file__).resolve().parents[2]
+                / "plugin_data/hospital_proactive/credentials.private.json"
+            )
+        self._intent_credentials = None
+        self._intent_fail_until = 0.0
 
     def enabled(self):
         return bool(self.config.get("service_enabled", True))
@@ -145,6 +170,47 @@ class HospitalService:
         if not isinstance(data.get("recording"), bool) or data.get("source") not in ("CONFIGURED", "FALLBACK"):
             raise ValueError("calendar invalid")
         return data
+
+    async def _ai_intent(self, text):
+        if self._intent_credentials is None:
+            credentials = json.loads(self.intent_credentials_path.read_text(encoding="utf-8-sig"))
+            base_url = str(credentials.get("base_url") or "").rstrip("/")
+            api_key = str(credentials.get("api_key") or "")
+            if not base_url or not api_key:
+                raise ValueError("intent credentials missing")
+            self._intent_credentials = (base_url, api_key)
+        base_url, api_key = self._intent_credentials
+        timeout = aiohttp.ClientTimeout(total=self.intent_timeout)
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
+            async with session.post(
+                base_url + "/chat/completions",
+                json=intent_payload(self.intent_model, text),
+                headers={"Authorization": "Bearer " + api_key},
+                allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    raise ValueError(f"intent HTTP {response.status}")
+                raw = await response.content.read(65537)
+                if len(raw) >= 65537:
+                    raise ValueError("intent response too large")
+                data = json.loads(raw)
+        choices = data.get("choices") if isinstance(data, dict) else None
+        content = ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+        return parse_intent_response(content)
+
+    async def classify_intent(self, text):
+        local = regex_intent(text)
+        value = (text or "").strip()
+        if not self.intent_enabled or not value or time.monotonic() < self._intent_fail_until:
+            return local
+        try:
+            result = await self._ai_intent(value)
+            self._intent_fail_until = 0.0
+            return merge_intent(result, local)
+        except Exception as exc:
+            self._intent_fail_until = time.monotonic() + INTENT_FAILURE_BACKOFF_SECONDS
+            logger.warning("hospital service intent classifier fallback: %s", type(exc).__name__)
+            return local
 
     async def evaluate(self, now=None):
         current = now or datetime.now(timezone.utc)

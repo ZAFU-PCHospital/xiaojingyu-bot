@@ -15,7 +15,7 @@ CGO_ENABLED=0 go build -trimpath -o wb2api ./cmd/server
 
 建立 `workbuddy` 系统用户，将二进制放入 `/opt/bot-stack/workbuddy/`，以 `config/workbuddy.example.json` 为基础创建该目录的 `config.json`。生成独立 `api_key`，仅监听 `127.0.0.1:7863`，保证数据和授权目录对运行用户可写。安装 [systemd 模板](../deploy/workbuddy.service.example) 后，根据网关面板完成上游授权。AstrBot 使用 `http://127.0.0.1:7863/v1` 及相同 key；群成员不能访问网关管理凭据。
 
-客服主动问答插件还读取 `/AstrBot/data/plugin_data/hospital_proactive/credentials.private.json`。从 `config/proactive-credentials.example.json` 复制到宿主机 `data/plugin_data/hospital_proactive/credentials.private.json`，填入网关地址和 key。已保存的开关和模型名在 `astrbot_plugin_hospital_proactive_config.json`。
+客服主动问答插件还读取 `/AstrBot/data/plugin_data/hospital_proactive/credentials.private.json`。从 `config/proactive-credentials.example.json` 复制到宿主机 `data/plugin_data/hospital_proactive/credentials.private.json`，填入网关地址和 key。已保存的开关和模型名在 `astrbot_plugin_hospital_proactive_config.json`。电脑医院插件的 AI 意图分类默认复用同一凭证文件，也可通过 `service_intent_private_config_path` 单独指定；分类异常或超时时退回内置正则。默认分类模型为 `global:hy4.1-flash`；旧配置中的 `cn:hy3` 会在代码内兼容到该模型，已保存的运行配置也应在部署时更新。
 
 ## QQ 官方机器人
 

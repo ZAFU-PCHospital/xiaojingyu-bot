@@ -1,11 +1,13 @@
 import asyncio
 import importlib
+import json
 import sys
 import tempfile
 import types
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1] / 'plugins' / 'astrbot_plugin_pc_hospital'
@@ -61,6 +63,140 @@ class ServiceRuntimeTest(unittest.TestCase):
 
     def arun(self, coro):
         return asyncio.run(coro)
+
+    def test_classify_intent_ai_for_unmatched_message_and_fallback(self):
+        missing = HospitalService(FakePlugin(
+            self.state_path,
+            service_intent_enabled=True,
+            service_intent_private_config_path=str(Path(self.tmp.name) / 'missing.json'),
+        ))
+        self.assertEqual(self.arun(missing.classify_intent('可以来清灰吗')),
+                         {'service': True, 'shop': False})
+        self.assertEqual(self.arun(missing.classify_intent('东湖校区那边今天能送过去修吗')),
+                         {'service': False, 'shop': False})
+        self.assertGreater(missing._intent_fail_until, 0)
+
+        service = HospitalService(FakePlugin(self.state_path, service_intent_enabled=True))
+        calls = []
+
+        async def fake_ai(text):
+            calls.append(text)
+            return {'service': True, 'shop': False}
+
+        service._ai_intent = fake_ai
+        self.assertEqual(self.arun(service.classify_intent('东湖校区那边今天能送过去修吗')),
+                         {'service': True, 'shop': False})
+        self.assertEqual(self.arun(service.classify_intent('佬们，A区的电脑医院还待客吗？')),
+                         {'service': True, 'shop': False})
+        self.assertEqual(calls, ['东湖校区那边今天能送过去修吗', '佬们，A区的电脑医院还待客吗？'])
+
+        async def misses(text):
+            return {'service': False, 'shop': False}
+
+        service._ai_intent = misses
+        self.assertEqual(self.arun(service.classify_intent('可以来清灰吗')),
+                         {'service': True, 'shop': False})
+
+        fail = HospitalService(FakePlugin(self.state_path, service_intent_enabled=True))
+        attempts = []
+
+        async def down(text):
+            attempts.append(text)
+            raise ValueError('gateway down')
+
+        fail._ai_intent = down
+        self.assertEqual(self.arun(fail.classify_intent('佬们，A区的电脑医院还待客吗？')),
+                         {'service': True, 'shop': False})
+        self.assertEqual(self.arun(fail.classify_intent('东湖校区那边今天能送过去修吗')),
+                         {'service': False, 'shop': False})
+        self.assertEqual(attempts, ['佬们，A区的电脑医院还待客吗？'], '失败后退避期内不再调用分类器')
+
+        disabled = HospitalService(FakePlugin(
+            self.state_path,
+            service_intent_enabled=False,
+        ))
+        self.assertEqual(self.arun(disabled.classify_intent('东湖校区那边今天能送过去修吗')),
+                         {'service': False, 'shop': False})
+
+    def test_ai_intent_http_response_errors_and_payload(self):
+        creds = Path(self.tmp.name) / 'credentials.json'
+        creds.write_text(json.dumps({'base_url': 'https://gateway.test/v1', 'api_key': 'test-key'}),
+                         encoding='utf-8')
+        service = HospitalService(FakePlugin(
+            self.state_path,
+            service_intent_enabled=True,
+            service_intent_private_config_path=str(creds),
+        ))
+
+        class FakeContent:
+            def __init__(self, payload):
+                self.payload = payload
+
+            async def read(self, _limit):
+                return self.payload
+
+        class FakeResponse:
+            def __init__(self, status, payload):
+                self.status = status
+                self.content = FakeContent(payload)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class FakeSession:
+            def __init__(self, response):
+                self.response = response
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def post(self, *args, **kwargs):
+                self.last_payload = kwargs.get('json')
+                return self.response
+
+        response = FakeResponse(200, b'{"choices":[{"message":{"content":"{\\"service\\":true,\\"shop\\":false}"}}]}')
+        session = FakeSession(response)
+        with patch.object(service_mod.aiohttp, 'ClientSession', lambda *a, **k: session):
+            result = self.arun(service._ai_intent('东湖校区今天能送过去修吗'))
+        self.assertEqual(result, {'service': True, 'shop': False})
+        self.assertEqual(session.last_payload['model'], service_core.DEFAULT_INTENT_MODEL)
+
+        for status, payload in [
+            (503, b'{}'),
+            (200, b'{"choices":[]}'),
+            (200, b'{"choices":[{"message":{"content":"not-json"}}]}'),
+            (200, b'x' * 65537),
+        ]:
+            session = FakeSession(FakeResponse(status, payload))
+            with patch.object(service_mod.aiohttp, 'ClientSession', lambda *a, **k: session):
+                with self.assertRaises(ValueError):
+                    self.arun(service._ai_intent('测试'))
+
+        with patch.object(service_mod.aiohttp, 'ClientSession', side_effect=asyncio.TimeoutError()):
+            self.assertEqual(self.arun(service.classify_intent('今天天气不错')),
+                             {'service': False, 'shop': False})
+
+    def test_intent_config_defaults_in_templates_and_schema(self):
+        root = Path(__file__).resolve().parents[1]
+        templates = json.loads((root / 'config/templates.json').read_text(encoding='utf-8-sig'))
+        plugins = templates['plugins']
+        self.assertEqual(plugins['astrbot_plugin_pc_hospital']['service_intent_model'],
+                         service_core.DEFAULT_INTENT_MODEL)
+        self.assertTrue(plugins['astrbot_plugin_pc_hospital']['service_intent_enabled'])
+        self.assertEqual(plugins['astrbot_plugin_hospital_proactive']['model'],
+                         service_core.DEFAULT_INTENT_MODEL)
+        schema = json.loads((root / 'plugins/astrbot_plugin_pc_hospital/_conf_schema.json').read_text(encoding='utf-8-sig'))
+        self.assertEqual(schema['service_intent_model']['default'], service_core.DEFAULT_INTENT_MODEL)
+        proactive_schema = json.loads(
+            (root / 'plugins/astrbot_plugin_hospital_proactive/_conf_schema.json').read_text(encoding='utf-8-sig')
+        )
+        self.assertEqual(proactive_schema['model']['default'], service_core.DEFAULT_INTENT_MODEL)
 
     def test_build_reply_buttons_and_doc_links_and_dedupe(self):
         event = FakeEvent()
