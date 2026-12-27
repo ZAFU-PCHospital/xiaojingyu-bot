@@ -31,7 +31,7 @@ ACTUAL_BUTTON_LABEL_ACTIVITY = "预约活动"
 ACTUAL_BUTTON_LABEL_DOCS = "电医文档"
 
 SHOP_INTENT_RE = re.compile(
-    r"(维修店|维修点|电脑店|修理店|维修铺|第三方维修|清灰店铺|百脑汇|去哪里修|去哪修|哪里修|修电脑的地方)"
+    r"(维修店|维修点|电脑店|修理店|修理铺|维修铺|电脑维修店|维修中心|第三方维修|清灰店铺|百脑汇|去哪里修|去哪修|哪里修|修电脑的地方)"
 )
 REPAIR_REQUEST_RE = re.compile(
     r"(清灰|换硅脂|硅脂|维修(?!店|点)|修电脑|修一下|修理|能修|可以修|可不可以修|能帮忙修|帮忙修|"
@@ -129,12 +129,19 @@ def regex_intent(text):
 
 
 def merge_intent(primary, fallback):
-    """AI result as primary; OR regex hits so a model false-negative cannot drop obvious service/shop wording."""
+    """Trust a positive AI result; fall back to regex only when AI reports neither intent."""
+    if isinstance(primary, dict) and (primary.get("service") is True or primary.get("shop") is True):
+        return {
+            "service": primary.get("service") is True,
+            "shop": primary.get("shop") is True,
+        }
+
     def flag(source, key):
         return isinstance(source, dict) and source.get(key) is True
+
     return {
-        "service": flag(primary, "service") or flag(fallback, "service"),
-        "shop": flag(primary, "shop") or flag(fallback, "shop"),
+        "service": flag(fallback, "service"),
+        "shop": flag(fallback, "shop"),
     }
 
 

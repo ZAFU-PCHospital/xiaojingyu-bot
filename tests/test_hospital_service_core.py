@@ -43,7 +43,8 @@ class RepairIntentTest(unittest.TestCase):
             self.assertFalse(core.is_repair_request(text), text)
 
     def test_shop_intent_and_regex_intent_labels(self):
-        for text in ['学校附近有推荐的维修店吗', '清灰店铺推荐一个', '去哪修电脑', '修电脑的地方在哪']:
+        for text in ['学校附近有推荐的维修店吗', '清灰店铺推荐一个', '去哪修电脑', '修电脑的地方在哪',
+                     '学校旁边有没有靠谱的修理铺推荐']:
             self.assertTrue(core.shop_intent(text), text)
             self.assertEqual(core.regex_intent(text), {'service': False, 'shop': True})
         self.assertEqual(core.regex_intent('佬们，A区的电脑医院还待客吗？'),
@@ -53,13 +54,16 @@ class RepairIntentTest(unittest.TestCase):
         self.assertTrue(core.is_repair_request('修电脑的话可以来吗'))
         self.assertFalse(core.shop_intent('修电脑的话可以来吗'))
 
-    def test_merge_intent_keeps_regex_hits_and_accepts_mixed_labels(self):
+    def test_merge_intent_keeps_positive_ai_and_regex_fallback(self):
         self.assertEqual(core.merge_intent({'service': False, 'shop': False},
                                            {'service': True, 'shop': False}),
                          {'service': True, 'shop': False})
         self.assertEqual(core.merge_intent({'service': True, 'shop': True},
                                            {'service': False, 'shop': False}),
                          {'service': True, 'shop': True})
+        self.assertEqual(core.merge_intent({'service': False, 'shop': True},
+                                           {'service': True, 'shop': False}),
+                         {'service': False, 'shop': True})
         self.assertEqual(core.merge_intent(None, {'service': False, 'shop': True}),
                          {'service': False, 'shop': True})
 
