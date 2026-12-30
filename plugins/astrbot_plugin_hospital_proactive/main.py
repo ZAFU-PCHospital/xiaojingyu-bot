@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import json
+import re
 import time
 import hashlib
 from collections import deque
@@ -27,6 +28,14 @@ def with_proactive_hint(text):
     if text.endswith(PROACTIVE_HINT):
         return text
     return (text + '\n\n' if text else '') + PROACTIVE_HINT
+
+
+def mention_prefix(event):
+    platform = getattr(event, 'get_platform_name', lambda: '')()
+    sender = str(event.get_sender_id() or '')
+    if platform != 'qq_official_webhook' or not re.fullmatch(r'[0-9A-Za-z_-]{1,128}', sender):
+        return ''
+    return f'<qqbot-at-user id="{sender}" /> '
 
 
 _CANDIDATE_PREFIX = '【自动候选，用户没有实际@'
@@ -307,11 +316,12 @@ class HospitalProactive(Star):
             try:
                 service = self.hospital_service()
                 direct_sent = False
+                mention = mention_prefix(event)
                 if service is not None:
                     composed = await service.build_reply(event, answer)
                     if composed.get('buttons'):
                         text = service.finalize_text(composed, fallback=False, proactive=True)
-                        direct_sent = await service.send_with_buttons(event, text, composed['buttons'])
+                        direct_sent = await service.send_with_buttons(event, mention + text, composed['buttons'])
                         if not direct_sent:
                             text = service.finalize_text(composed, fallback=True, proactive=True)
                     else:
@@ -320,7 +330,7 @@ class HospitalProactive(Star):
                     from data.plugins.astrbot_plugin_pc_hospital.policy import with_disclaimer
                     text = with_proactive_hint(with_disclaimer(answer))
                 if not direct_sent:
-                    await asyncio.wait_for(event.send(event.plain_result(text)), timeout=25)
+                    await asyncio.wait_for(event.send(event.plain_result(mention + text)), timeout=25)
                 if direct_sent:
                     pc_plugin = self.hospital_pc_plugin()
                     if pc_plugin is not None and hasattr(pc_plugin, 'index'):

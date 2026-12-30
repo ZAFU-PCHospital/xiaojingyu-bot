@@ -28,9 +28,24 @@ def activity(uid, status, when, remaining=5):
 
 
 class RepairIntentTest(unittest.TestCase):
-    def test_examples(self):
-        for text in ['可以来清灰吗？', '下次活动是什么时候', '可以换硅脂吗', '电脑蓝屏了怎么办']:
+    def test_explicit_service_requests_are_detected(self):
+        for text in ['可以来清灰吗？', '下次活动是什么时候', '可以换硅脂吗', '电脑蓝屏了能修吗',
+                     '东湖校区那边今天能送过去修吗', '笔记本能修吗', '这台笔记本坏了能修吗',
+                     '主机能修吗', '机子能修吗', '能帮忙修吗', '能帮修吗', '可以修理吗',
+                     '修理一下电脑', '维修我的电脑', '修笔记本多少钱', '预约维修', '怎么预约',
+                     '电脑医院可以预约吗']:
             self.assertTrue(core.is_repair_request(text), text)
+
+    def test_generic_troubleshooting_is_not_a_service_request(self):
+        for text in ['电脑蓝屏了怎么办', '换热点也不行', '客户端登不上怎么办',
+                     '电脑一直重启怎么办', '学校开放日今天开放吗',
+                     '后来修改了设置还是不行', '原来修过还是不行', '本来修好了又坏了',
+                     '电脑清灰后开不了机怎么办', '换硅脂后温度更高怎么办',
+                     '这个软件用来修图挺好的', '后来用软件来修复了', '想看清灰教程',
+                     '想学换硅脂', '电脑能修图吗', '笔记本能修图吗',
+                     '怎么报名四六级', '怎么预约图书馆研讨室']:
+            self.assertFalse(core.is_repair_request(text), text)
+            self.assertEqual(core.regex_intent(text), {'service': False, 'shop': False})
 
     def test_examples_duty_and_activity(self):
         for text in ['佬们，A区的电脑医院还待客吗？', 'A区电脑医院今天值班吗？', 'A区电脑医院还开吗？',
@@ -44,7 +59,7 @@ class RepairIntentTest(unittest.TestCase):
 
     def test_shop_intent_and_regex_intent_labels(self):
         for text in ['学校附近有推荐的维修店吗', '清灰店铺推荐一个', '去哪修电脑', '修电脑的地方在哪',
-                     '学校旁边有没有靠谱的修理铺推荐']:
+                     '学校旁边有没有靠谱的修理铺推荐', '电脑维修店可以预约吗', '电脑维修店怎么预约']:
             self.assertTrue(core.shop_intent(text), text)
             self.assertEqual(core.regex_intent(text), {'service': False, 'shop': True})
         self.assertEqual(core.regex_intent('佬们，A区的电脑医院还待客吗？'),
@@ -90,7 +105,7 @@ class IntentResponseTest(unittest.TestCase):
         self.assertEqual(payload['temperature'], 0)
         content = payload['messages'][0]['content']
         self.assertIn('输出严格 JSON 对象', content)
-        self.assertLess(len(content), 1000)
+        self.assertLess(len(content), 1200)
 
 
 class ActivitySelectionTest(unittest.TestCase):

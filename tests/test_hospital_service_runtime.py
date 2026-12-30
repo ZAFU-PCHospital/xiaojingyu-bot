@@ -72,8 +72,12 @@ class ServiceRuntimeTest(unittest.TestCase):
         ))
         self.assertEqual(self.arun(missing.classify_intent('可以来清灰吗')),
                          {'service': True, 'shop': False})
-        self.assertEqual(self.arun(missing.classify_intent('东湖校区那边今天能送过去修吗')),
+        self.assertEqual(self.arun(missing.classify_intent('电脑蓝屏了怎么办')),
                          {'service': False, 'shop': False})
+        self.assertEqual(self.arun(missing.classify_intent('换热点也不行')),
+                         {'service': False, 'shop': False})
+        self.assertEqual(self.arun(missing.classify_intent('东湖校区那边今天能送过去修吗')),
+                         {'service': True, 'shop': False})
         self.assertGreater(missing._intent_fail_until, 0)
 
         service = HospitalService(FakePlugin(self.state_path, service_intent_enabled=True))
@@ -96,6 +100,8 @@ class ServiceRuntimeTest(unittest.TestCase):
         service._ai_intent = misses
         self.assertEqual(self.arun(service.classify_intent('可以来清灰吗')),
                          {'service': True, 'shop': False})
+        self.assertEqual(self.arun(service.classify_intent('电脑蓝屏了怎么办')),
+                         {'service': False, 'shop': False})
 
         fail = HospitalService(FakePlugin(self.state_path, service_intent_enabled=True))
         attempts = []
@@ -107,7 +113,7 @@ class ServiceRuntimeTest(unittest.TestCase):
         fail._ai_intent = down
         self.assertEqual(self.arun(fail.classify_intent('佬们，A区的电脑医院还待客吗？')),
                          {'service': True, 'shop': False})
-        self.assertEqual(self.arun(fail.classify_intent('东湖校区那边今天能送过去修吗')),
+        self.assertEqual(self.arun(fail.classify_intent('换热点也不行')),
                          {'service': False, 'shop': False})
         self.assertEqual(attempts, ['佬们，A区的电脑医院还待客吗？'], '失败后退避期内不再调用分类器')
 
@@ -115,7 +121,7 @@ class ServiceRuntimeTest(unittest.TestCase):
             self.state_path,
             service_intent_enabled=False,
         ))
-        self.assertEqual(self.arun(disabled.classify_intent('东湖校区那边今天能送过去修吗')),
+        self.assertEqual(self.arun(disabled.classify_intent('换热点也不行')),
                          {'service': False, 'shop': False})
 
     def test_ai_intent_http_response_errors_and_payload(self):
