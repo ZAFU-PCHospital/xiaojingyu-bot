@@ -12,12 +12,20 @@ SILENT_RE = re.compile(
     r"(?:\[SILENT\]|【SILENT】|［SILENT］)",
     re.IGNORECASE,
 )
+PLACEHOLDER_RE = re.compile(
+    r"\[(?:表情(?::(?:\[[^\]]*\]|[^\]]*))?|图片|动画表情|视频|语音|文件|闪照|红包|转发消息)\]"
+)
 
 
 def scrub_silent(text: str) -> str:
     if not text:
         return text
     return SILENT_RE.sub("", text)
+
+
+def friend_text(parts) -> str:
+    raw = " ".join(p.text or "" for p in parts if isinstance(p, Plain))
+    return PLACEHOLDER_RE.sub("", raw).strip()
 
 
 # Only explicitly bound friend sessions participate. This filter runs before
@@ -84,9 +92,9 @@ class SilentFilterPlugin(Star):
             return
         if getattr(event, 'is_at_or_wake_command', False):
             return
-        # An unaddressed image-only message should not wake the conversational
-        # agent, but it must still reach other handlers such as meme collection.
-        eligible = any(isinstance(p, Plain) and p.text.strip() for p in parts)
+        # An unaddressed image/face-only message should not wake the
+        # conversational agent, but it must still reach meme collection.
+        eligible = bool(friend_text(parts))
         if not eligible and any(isinstance(p, Image) for p in parts):
             return
         if not eligible or random.random() >= _AUTO_REPLY_PROBABILITY:
@@ -94,6 +102,7 @@ class SilentFilterPlugin(Star):
             return
         # AstrBot 4.29 requires an explicit wake flag for its native agent.
         # should_call_llm(True) actually suppresses that default agent path.
+        event.set_extra('_friend_auto_reply', True)
         event.is_at_or_wake_command = True
         event.should_call_llm(False)
         logger.info('friend auto reply selected: origin=%s inbound=%s', event.unified_msg_origin, str(event.message_obj.message_id))
@@ -102,11 +111,13 @@ class SilentFilterPlugin(Star):
     async def focus_friend_chat_on_text(self, event, req):
         if str(event.unified_msg_origin) not in _AUTO_REPLY_SESSIONS:
             return
+        if not event.get_extra('_friend_auto_reply', False):
+            return
         req.system_prompt = (req.system_prompt or "") + (
-            "\n[群聊图片] 别人发的表情包通常只是表达情绪，不必点评、"
-            "解读或描述画面。优先自然回应文字和聊天语境；只有用户明确"
-            "要求看图、问图片内容，或理解当前问题确实需要时才讨论图片。"
-            "用户要求看图时正常识图回答。\n"
+            "\n[群聊主动接话] 当前是对群友消息的主动接话。别人发的表情包/图片通常只是表达情绪，"
+            "不要主动描述、识别、点评或评价画面，也不要猜测或复述表情包角色/梗；只回应有实质文字的内容。"
+            "即使聊天上下文里出现表情包/图片，只要用户没有明确要求看图或询问图片，就忽略图片，"
+            "只围绕文字和语境自然回复。用户明确要求看图时正常识图回答。\n"
         )
 
     @filter.on_llm_response()
